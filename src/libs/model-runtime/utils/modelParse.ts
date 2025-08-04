@@ -26,7 +26,12 @@ export const MODEL_LIST_CONFIGS = {
   llama: {
     functionCallKeywords: ['llama-3.2', 'llama-3.3', 'llama-4'],
     reasoningKeywords: [],
-    visionKeywords: [],
+    visionKeywords: ['llava'],
+  },
+  moonshot: {
+    functionCallKeywords: ['moonshot', 'kimi'],
+    reasoningKeywords: ['thinking'],
+    visionKeywords: ['vision', 'kimi-latest', 'kimi-thinking-preview'],
   },
   openai: {
     excludeKeywords: ['audio'],
@@ -45,7 +50,7 @@ export const MODEL_LIST_CONFIGS = {
       'qwen2.5',
       'qwen3',
     ],
-    reasoningKeywords: ['qvq', 'qwq', 'qwen3'],
+    reasoningKeywords: ['qvq', 'qwq', 'qwen3', '!-instruct-', '!-coder-'],
     visionKeywords: ['qvq', 'vl'],
   },
   v0: {
@@ -54,9 +59,14 @@ export const MODEL_LIST_CONFIGS = {
     visionKeywords: ['v0'],
   },
   volcengine: {
-    functionCallKeywords: ['doubao-1.5'],
-    reasoningKeywords: ['thinking', '-r1'],
-    visionKeywords: ['vision', '-m'],
+    functionCallKeywords: ['1.5', '1-5', '1.6', '1-6'],
+    reasoningKeywords: ['thinking', 'seed', 'ui-tars'],
+    visionKeywords: ['vision', '-m', 'seed', 'ui-tars'],
+  },
+  xai: {
+    functionCallKeywords: ['grok'],
+    reasoningKeywords: ['mini', 'grok-4'],
+    visionKeywords: ['vision', 'grok-4'],
   },
   zeroone: {
     functionCallKeywords: ['fc'],
@@ -65,7 +75,7 @@ export const MODEL_LIST_CONFIGS = {
   zhipu: {
     functionCallKeywords: ['glm-4', 'glm-z1'],
     reasoningKeywords: ['glm-zero', 'glm-z1', 'glm-4.5'],
-    visionKeywords: ['glm-4v'],
+    visionKeywords: ['glm-4v', 'glm-4.1v'],
   },
 } as const;
 
@@ -74,14 +84,86 @@ export const PROVIDER_DETECTION_CONFIG = {
   anthropic: ['claude'],
   deepseek: ['deepseek'],
   google: ['gemini'],
-  llama: ['llama'],
+  llama: ['llama', 'llava'],
+  moonshot: ['moonshot', 'kimi'],
   openai: ['o1', 'o3', 'o4', 'gpt-'],
   qwen: ['qwen', 'qwq', 'qvq'],
   v0: ['v0'],
   volcengine: ['doubao'],
+  xai: ['grok'],
   zeroone: ['yi-'],
   zhipu: ['glm'],
 } as const;
+
+/**
+ * 检测关键词列表是否匹配模型ID（支持多种匹配模式）
+ * @param modelId 模型ID（小写）
+ * @param keywords 关键词列表，支持以下前缀：
+ *   - ^ 开头：只在模型ID开头匹配
+ *   - ! 开头：排除匹配，优先级最高
+ *   - 无前缀：包含匹配（默认行为）
+ * @returns 是否匹配（排除逻辑优先）
+ */
+const isKeywordListMatch = (modelId: string, keywords: readonly string[]): boolean => {
+  // 先检查排除规则（感叹号开头）
+  const excludeKeywords = keywords.filter((keyword) => keyword.startsWith('!'));
+  const includeKeywords = keywords.filter((keyword) => !keyword.startsWith('!'));
+
+  // 如果匹配任何排除规则，直接返回 false
+  for (const excludeKeyword of excludeKeywords) {
+    const keywordWithoutPrefix = excludeKeyword.slice(1);
+    const isMatch = keywordWithoutPrefix.startsWith('^')
+      ? modelId.startsWith(keywordWithoutPrefix.slice(1))
+      : modelId.includes(keywordWithoutPrefix);
+
+    if (isMatch) {
+      return false;
+    }
+  }
+
+  // 检查包含规则
+  return includeKeywords.some((keyword) => {
+    if (keyword.startsWith('^')) {
+      // ^ 开头则只在开头匹配
+      const keywordWithoutPrefix = keyword.slice(1);
+      return modelId.startsWith(keywordWithoutPrefix);
+    }
+    // 默认行为：包含匹配
+    return modelId.includes(keyword);
+  });
+};
+
+/**
+ * 根据提供商类型查找对应的本地模型配置
+ * @param modelId 模型ID
+ * @param provider 提供商类型
+ * @returns 匹配的本地模型配置
+ */
+const findKnownModelByProvider = async (
+  modelId: string,
+  provider: keyof typeof MODEL_LIST_CONFIGS,
+): Promise<any> => {
+  const lowerModelId = modelId.toLowerCase();
+
+  try {
+    // 动态构建导入路径
+    const modulePath = `@/config/aiModels/${provider}`;
+
+    // 尝试动态导入对应的配置文件
+    const moduleImport = await import(modulePath);
+    const providerModels = moduleImport.default;
+
+    // 如果导入成功且有数据，进行查找
+    if (Array.isArray(providerModels)) {
+      return providerModels.find((m) => m.id.toLowerCase() === lowerModelId);
+    }
+
+    return null;
+  } catch {
+    // 如果导入失败（文件不存在或其他错误），返回 null
+    return null;
+  }
+};
 
 /**
  * 检测单个模型的提供商类型
@@ -92,7 +174,7 @@ export const detectModelProvider = (modelId: string): keyof typeof MODEL_LIST_CO
   const lowerModelId = modelId.toLowerCase();
 
   for (const [provider, keywords] of Object.entries(PROVIDER_DETECTION_CONFIG)) {
-    const hasKeyword = keywords.some((keyword) => lowerModelId.includes(keyword));
+    const hasKeyword = isKeywordListMatch(lowerModelId, keywords);
 
     if (hasKeyword && provider in MODEL_LIST_CONFIGS) {
       return provider as keyof typeof MODEL_LIST_CONFIGS;
@@ -100,6 +182,39 @@ export const detectModelProvider = (modelId: string): keyof typeof MODEL_LIST_CO
   }
 
   return 'openai';
+};
+
+/**
+ * 将时间戳转换为日期字符串
+ * @param timestamp 时间戳（秒）
+ * @returns 格式化的日期字符串 (YYYY-MM-DD)
+ */
+const formatTimestampToDate = (timestamp: number): string => {
+  const date = new Date(timestamp * 1000); // 将秒转换为毫秒
+  return date.toISOString().split('T')[0]; // 返回 YYYY-MM-DD 格式
+};
+
+/**
+ * 处理 releasedAt 字段
+ * @param model 模型对象
+ * @param knownModel 已知模型配置
+ * @returns 处理后的 releasedAt 值
+ */
+const processReleasedAt = (model: any, knownModel?: any): string | undefined => {
+  // 优先检查 model.created
+  if (model.created !== undefined && model.created !== null) {
+    // 检查是否为时间戳格式
+    if (typeof model.created === 'number' && model.created > 1_500_000_000) {
+      return formatTimestampToDate(model.created);
+    }
+    // 如果 created 是字符串且已经是日期格式，直接返回
+    if (typeof model.created === 'string') {
+      return model.created;
+    }
+  }
+
+  // 回退到原有逻辑
+  return model.releasedAt ?? knownModel?.releasedAt ?? undefined;
 };
 
 /**
@@ -117,31 +232,33 @@ const processModelCard = (
     excludeKeywords = [],
   } = config;
 
-  const isExcludedModel = excludeKeywords.some((keyword) =>
-    model.id.toLowerCase().includes(keyword),
-  );
+  const isExcludedModel = isKeywordListMatch(model.id.toLowerCase(), excludeKeywords);
 
   return {
     contextWindowTokens: model.contextWindowTokens ?? knownModel?.contextWindowTokens ?? undefined,
-    displayName: model.displayName ?? knownModel?.displayName ?? model.id,
+    description: model.description ?? knownModel?.description ?? '',
+    displayName: (model.displayName ?? knownModel?.displayName ?? model.id)
+      .replaceAll(/\s*[(（][^)）]*[)）]\s*/g, '')
+      .trim(), // 去除括号内容
     enabled: knownModel?.enabled || false,
     functionCall:
-      (functionCallKeywords.some((keyword) => model.id.toLowerCase().includes(keyword)) &&
-        !isExcludedModel) ||
-      knownModel?.abilities?.functionCall ||
-      false,
+      model.functionCall ??
+      knownModel?.abilities?.functionCall ??
+      ((isKeywordListMatch(model.id.toLowerCase(), functionCallKeywords) && !isExcludedModel) ||
+        false),
     id: model.id,
     maxOutput: model.maxOutput ?? knownModel?.maxOutput ?? undefined,
+    // pricing: knownModel?.pricing ?? undefined,
     reasoning:
-      reasoningKeywords.some((keyword) => model.id.toLowerCase().includes(keyword)) ||
-      knownModel?.abilities?.reasoning ||
-      false,
+      model.reasoning ??
+      knownModel?.abilities?.reasoning ??
+      (isKeywordListMatch(model.id.toLowerCase(), reasoningKeywords) || false),
+    releasedAt: processReleasedAt(model, knownModel),
     type: model.type || knownModel?.type || 'chat',
     vision:
-      (visionKeywords.some((keyword) => model.id.toLowerCase().includes(keyword)) &&
-        !isExcludedModel) ||
-      knownModel?.abilities?.vision ||
-      false,
+      model.vision ??
+      knownModel?.abilities?.vision ??
+      ((isKeywordListMatch(model.id.toLowerCase(), visionKeywords) && !isExcludedModel) || false),
   };
 };
 
@@ -149,23 +266,35 @@ const processModelCard = (
  * 处理单一提供商的模型列表
  * @param modelList 模型列表
  * @param config 提供商配置
+ * @param provider 提供商类型（可选，用于优先匹配对应的本地配置）
  * @returns 处理后的模型卡片列表
  */
 export const processModelList = async (
   modelList: Array<{ id: string }>,
   config: ModelProcessorConfig,
+  provider?: keyof typeof MODEL_LIST_CONFIGS,
 ): Promise<ChatModelCard[]> => {
   const { LOBE_DEFAULT_MODEL_LIST } = await import('@/config/aiModels');
 
-  return modelList
-    .map((model) => {
-      const knownModel = LOBE_DEFAULT_MODEL_LIST.find(
-        (m) => model.id.toLowerCase() === m.id.toLowerCase(),
-      );
+  return Promise.all(
+    modelList.map(async (model) => {
+      let knownModel: any = null;
+
+      // 如果提供了provider，优先使用提供商特定的配置
+      if (provider) {
+        knownModel = await findKnownModelByProvider(model.id, provider);
+      }
+
+      // 如果未找到，回退到全局配置
+      if (!knownModel) {
+        knownModel = LOBE_DEFAULT_MODEL_LIST.find(
+          (m) => model.id.toLowerCase() === m.id.toLowerCase(),
+        );
+      }
 
       return processModelCard(model, config, knownModel);
-    })
-    .filter(Boolean);
+    }),
+  ).then((results) => results.filter(Boolean));
 };
 
 /**
@@ -178,16 +307,22 @@ export const processMultiProviderModelList = async (
 ): Promise<ChatModelCard[]> => {
   const { LOBE_DEFAULT_MODEL_LIST } = await import('@/config/aiModels');
 
-  return modelList
-    .map((model) => {
+  return Promise.all(
+    modelList.map(async (model) => {
       const detectedProvider = detectModelProvider(model.id);
       const config = MODEL_LIST_CONFIGS[detectedProvider];
 
-      const knownModel = LOBE_DEFAULT_MODEL_LIST.find(
-        (m) => model.id.toLowerCase() === m.id.toLowerCase(),
-      );
+      // 优先使用提供商特定的配置
+      let knownModel = await findKnownModelByProvider(model.id, detectedProvider);
+
+      // 如果未找到，回退到全局配置
+      if (!knownModel) {
+        knownModel = LOBE_DEFAULT_MODEL_LIST.find(
+          (m) => model.id.toLowerCase() === m.id.toLowerCase(),
+        );
+      }
 
       return processModelCard(model, config, knownModel);
-    })
-    .filter(Boolean);
+    }),
+  ).then((results) => results.filter(Boolean));
 };
